@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using YamlDotNet.Serialization;
 using System.Threading.Tasks;
 using System.Linq;
@@ -35,6 +35,12 @@ namespace Lz.Gen
         }
         public async Task ProcessAsync(SolutionBase solution)
         {
+            // PRE-FLIGHT, BEFORE ANYTHING IS WRITTEN (2026-11-29). Generating a project deletes its *.g.* files first,
+            // so a directive that refuses its input half way through a run leaves the tree with generated files gone.
+            // Each directive gets one chance here, with the solution in hand, to read what it needs and refuse.
+            foreach (var directive in this.Values.Where(d => !d.IsDefault))
+                await directive.PreflightAsync(solution);
+
             // Note that the order in which we process the Directive Types is important
             await ProcessSchemasAsync(solution);
             await ProcessModulesAsync(solution);
@@ -47,8 +53,26 @@ namespace Lz.Gen
             await ProcessAsync(solution, "Tenancy");
             await ProcessAsync(solution, "Deployment");
 
+            // DIRECTIVE TYPES A PLUGIN REGISTERED (GenExtensions.RegisterDirective), last and in name order.
+            // Until 2026-11-29 a registered type was parsed and validated and then never generated: the list
+            // above is every type this method ran, so a plugin's directive was accepted and silently did nothing.
+            // Last, because a plugin's artifacts may read what the built-in ones wrote. A plugin that registers
+            // a built-in NAME overrides that type's class and has already run above.
+            foreach (var type in PluginDirectiveTypes())
+                await ProcessAsync(solution, type);
+
             await Task.Delay(0);    
         }
+        internal static readonly string[] BuiltInDirectiveTypes =
+            { "Schema", "Module", "Container", "Api", "Authentication", "Queue", "Service", "WebApp", "Tenancy", "Deployment" };
+
+        /// <summary>The directive type names a plugin registered that are not built-in ones, in ordinal order.</summary>
+        internal static List<string> PluginDirectiveTypes()
+            => GenExtensions.DirectiveTypes.Keys
+                .Where(name => !BuiltInDirectiveTypes.Contains(name, StringComparer.Ordinal))
+                .OrderBy(name => name, StringComparer.Ordinal)
+                .ToList();
+
         private async Task ProcessAsync(SolutionBase solution, string type)
         {
             await InfoAsync($"Generating {type} Artifacts:");

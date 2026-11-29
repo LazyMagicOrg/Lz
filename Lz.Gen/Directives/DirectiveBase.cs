@@ -77,6 +77,13 @@ namespace Lz.Gen
             else
                 throw new Exception($"{Key}.Defaults={Defaults}, referenced default not found.");
         }
+        /// <summary>
+        /// Called for every directive that is not a default, after the directives file is validated and BEFORE any
+        /// directive generates. Override it to read and check an input that needs the solution (a file beside
+        /// LazyMagic.yaml), and throw to refuse the run while the tree is still untouched.
+        /// </summary>
+        public virtual Task PreflightAsync(SolutionBase solution) => Task.CompletedTask;
+
         public virtual async Task GenerateAsync(SolutionBase solution)
         {
             foreach (var artifact in Artifacts.Values)
