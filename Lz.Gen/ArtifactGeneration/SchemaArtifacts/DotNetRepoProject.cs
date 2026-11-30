@@ -33,6 +33,22 @@ namespace Lz.Gen
         public override string OutputFolder { get; set; } = "Schemas";
         public List<string> ExportedEntities { get; set; } = new List<string>();
         public string RepoLifetime { get; set; } = "Transient";
+
+        /// <summary>
+        /// OPT-IN (2026-11-29). When true, each generated repo carries the four STORE SEAMS: protected virtual
+        /// StoreCreateAsync, StoreReadAsync, StoreUpdateAsync and StoreDeleteAsync, each a one-line call to the
+        /// generated store operation. A hand-written method in the repo that calls the seam, where it would have
+        /// called <c>base.CreateAsync</c>, can then be run by a test over a subclass that answers for the store:
+        /// a <c>base.</c> call cannot be replaced by a subclass, a virtual one can.
+        ///
+        /// <para>FALSE BY DEFAULT, and with it false the generated file is byte for byte what it was. A system
+        /// turns it on in LazyMagic.yaml under the schema directive's DotNetRepoProject artifact.</para>
+        ///
+        /// <para>A SEAM THE REPO ALREADY WRITES BY HAND IS NOT GENERATED. Some carry logic (a write that
+        /// keeps a second record in step, a delete that counts), so the generator reads the project's own
+        /// hand-written files and leaves out any of the four names the repo class already declares.</para>
+        /// </summary>
+        public bool StoreSeams { get; set; } = false;
         #endregion
         /// <summary>
         /// This process generates a repo project from an OpenApi document.
@@ -112,6 +128,11 @@ namespace Lz.Gen
                 var sourceProjectDir = ResolveTemplateSourceDir(solution);
                 await InfoAsync($"Generating {directive.Key} {projectName} from {sourceProjectDir}");
                 var targetProjectDir = CombinePath(solution.SolutionRootFolderPath, Path.Combine(OutputFolder, projectName));
+
+                // The seams each repo already writes by hand, read BEFORE any file is touched, as the tables are.
+                var handWrittenSeams = StoreSeams
+                    ? HandWrittenStoreSeams(targetProjectDir)
+                    : new Dictionary<string, List<string>>();
                 var csprojFileName = GetCsprojFile(sourceProjectDir);
                 var filesToExclude = new List<string> { csprojFileName, "User.props", "SRCREADME.md" };
                 CopyProject(sourceProjectDir, targetProjectDir, filesToExclude);
@@ -136,7 +157,8 @@ namespace Lz.Gen
                     interfaces.Add("I" + className);
                     var filePath = Path.Combine(targetProjectDir, "Repos", className + ".g.cs");
                     WriteGeneratedFile(
-                        filePath, RepoClassSource(projectName, classDeclaration.Key, tables[classDeclaration.Key]));
+                        filePath, RepoClassSource(projectName, classDeclaration.Key, tables[classDeclaration.Key],
+                            StoreSeams, handWrittenSeams.TryGetValue(className, out var hand) ? hand : null));
                 }
 
                 // Generate Service Registrations class
@@ -329,9 +351,79 @@ public static partial class {projectName}Extensions
             };
         }
 
+        internal static readonly string[] StoreSeamNames =
+            { "StoreCreateAsync", "StoreReadAsync", "StoreUpdateAsync", "StoreDeleteAsync" };
+
+        /// <summary>
+        /// For each class in the project's hand-written C# files, the store-seam names it declares. Generated
+        /// files (*.g.*) and build output are not read. A file that does not parse cleanly is still read for
+        /// what it declares: the compiler, not the generator, is what reports it.
+        /// </summary>
+        internal static Dictionary<string, List<string>> HandWrittenStoreSeams(string projectDir)
+        {
+            var found = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            if (!Directory.Exists(projectDir))
+                return found;
+            foreach (var file in Directory.EnumerateFiles(projectDir, "*.cs", SearchOption.AllDirectories)
+                         .OrderBy(f => f, StringComparer.Ordinal))
+            {
+                var relative = Path.GetRelativePath(projectDir, file).Replace('\\', '/');
+                if (Path.GetFileName(file).Contains(".g.") || relative.StartsWith("bin/") || relative.StartsWith("obj/"))
+                    continue;
+                var root = CSharpSyntaxTree.ParseText(File.ReadAllText(file)).GetRoot();
+                foreach (var type in root.DescendantNodes().OfType<ClassDeclarationSyntax>())
+                {
+                    var names = type.Members.OfType<MethodDeclarationSyntax>()
+                        .Select(m => m.Identifier.Text)
+                        .Where(n => StoreSeamNames.Contains(n, StringComparer.Ordinal))
+                        .Distinct(StringComparer.Ordinal);
+                    foreach (var name in names)
+                    {
+                        if (!found.TryGetValue(type.Identifier.Text, out var list))
+                            found[type.Identifier.Text] = list = new List<string>();
+                        if (!list.Contains(name, StringComparer.Ordinal))
+                            list.Add(name);
+                    }
+                }
+            }
+            return found;
+        }
+
+        /// <summary>The seam lines for one repo: every seam it does not write by hand, in a fixed order.</summary>
+        internal static string StoreSeamSource(string entityName, IReadOnlyCollection<string> handWritten)
+        {
+            handWritten ??= Array.Empty<string>();
+            var seams = new (string Name, string Line)[]
+            {
+                ("StoreCreateAsync", $"    protected virtual Task<ActionResult<{entityName}>> StoreCreateAsync(ICallerInfo callerInfo, {entityName} data) => base.CreateAsync(callerInfo, data);"),
+                ("StoreReadAsync", $"    protected virtual Task<ActionResult<{entityName}>> StoreReadAsync(ICallerInfo callerInfo, string id) => base.ReadAsync(callerInfo, id);"),
+                ("StoreUpdateAsync", $"    protected virtual Task<ActionResult<{entityName}>> StoreUpdateAsync(ICallerInfo callerInfo, {entityName} data, bool forceUpdate = false) => base.UpdateAsync(callerInfo, data, forceUpdate);"),
+                ("StoreDeleteAsync", $"    protected virtual Task<StatusCodeResult> StoreDeleteAsync(ICallerInfo callerInfo, string id) => base.DeleteAsync(callerInfo, id);"),
+            };
+            var kept = StoreSeamNames.Where(n => handWritten.Contains(n, StringComparer.Ordinal)).ToList();
+            var lines = new List<string>
+            {
+                "",
+                "    // STORE SEAMS (DotNetRepoProject.StoreSeams). The one place this repo's hand-written code reaches the",
+                "    // generated store operation: call these where you would call base.CreateAsync and its like, and a test",
+                "    // can run that code over a subclass that answers for the store. In production each is the generated op.",
+            };
+            if (kept.Count > 0)
+                lines.Add($"    // Written by hand in this repo, so not generated here: {string.Join(", ", kept)}.");
+            lines.AddRange(seams.Where(x => !kept.Contains(x.Name, StringComparer.Ordinal)).Select(x => x.Line));
+            return string.Join("\n", lines) + "\n";
+        }
+
         /// <summary>A generated repo: the class, its interface, and the table its schema declares.</summary>
         internal static string RepoClassSource(string nameSpace, string entityName, RepoTable table)
+            => RepoClassSource(nameSpace, entityName, table, storeSeams: false, handWrittenSeams: null);
+
+        /// <summary>The same, with the store seams when <paramref name="storeSeams"/> is on. Off, it is the
+        /// file this generator has always written, to the byte.</summary>
+        internal static string RepoClassSource(
+            string nameSpace, string entityName, RepoTable table, bool storeSeams, IReadOnlyCollection<string> handWrittenSeams)
         {
+            var seams = storeSeams ? StoreSeamSource(entityName, handWrittenSeams) : "";
             return $@"
 //----------------------
 // <auto-generated>
@@ -348,7 +440,7 @@ public partial class {entityName}Repo : DYDBRepository<{entityName}>, I{entityNa
     // From the {entityName} schema's {TableLevelKey} and {TableKindKey}; LazyMagic's defaults when absent.
     protected override TableLevel TableLevel => TableLevel.{table.Level};
     protected override TableKind TableKind => TableKind.{table.Kind};
-}}
+{seams}}}
 ";
         }
     }
